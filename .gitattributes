@@ -1,0 +1,4 @@
+* text=auto
+*.smali text eol=lf
+gradlew text eol=lf
+*.webp binary

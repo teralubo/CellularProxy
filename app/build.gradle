@@ -1,0 +1,118 @@
+import java.security.MessageDigest
+
+plugins {
+    id 'base'
+}
+
+def apkName = 'CellularProxy-1.0.0-beta-recovered.apk'
+def originalDigest = 'b1d9ff79bb281c028526ae0a14730a225f52d1741721308ec9d9c599d5389a5e'
+def originalApk = rootProject.layout.projectDirectory.file('CellularProxy.apk')
+def sources = layout.projectDirectory.dir('src/main')
+def staged = layout.buildDirectory.dir('recovery/staged')
+def framework = layout.buildDirectory.dir('recovery/framework')
+def stageMarker = layout.buildDirectory.file('recovery/staged.marker')
+def unsignedApk = layout.buildDirectory.file('recovery/unsigned.apk')
+def alignedApk = layout.buildDirectory.file('recovery/aligned.apk')
+def keystore = layout.buildDirectory.file('recovery/recovery-debug.keystore')
+def signedApk = layout.buildDirectory.file("outputs/apk/recovered/${apkName}")
+
+def javaHome = file(System.getProperty('java.home'))
+def windows = System.getProperty('os.name').toLowerCase(Locale.ROOT).startsWith('windows')
+def javaTool = { String name -> new File(javaHome, "bin/${name}${windows ? '.exe' : ''}") }
+def sdk = providers.environmentVariable('ANDROID_HOME')
+    .orElse(providers.environmentVariable('ANDROID_SDK_ROOT'))
+def androidTool = { String name, String windowsSuffix ->
+    if (!sdk.present) {
+        throw new GradleException('Set ANDROID_HOME to the Android SDK directory.')
+    }
+    new File(sdk.get(), "build-tools/37.0.0/${name}${windows ? windowsSuffix : ''}")
+}
+def apktool = providers.gradleProperty('apktoolJar')
+    .map { rootProject.file(it) }
+    .orElse(rootProject.layout.projectDirectory.file('.recovery/apktool.jar').asFile)
+def runTool = { List arguments ->
+    exec { commandLine arguments }
+}
+
+tasks.register('stageRecovery') {
+    inputs.file(originalApk)
+    inputs.file(apktool)
+    inputs.dir(sources)
+    localState.register(staged, framework)
+    outputs.file(stageMarker)
+    outputs.upToDateWhen { staged.get().file('apktool.yml').asFile.isFile() }
+    doLast {
+        def digest = MessageDigest.getInstance('SHA-256')
+        originalApk.asFile.withInputStream { stream ->
+            byte[] buffer = new byte[65536]
+            int count
+            while ((count = stream.read(buffer)) != -1) {
+                digest.update(buffer, 0, count)
+            }
+        }
+        if (digest.digest().encodeHex().toString() != originalDigest) {
+            throw new GradleException('CellularProxy.apk does not match the recovery input SHA-256.')
+        }
+
+        def stagingDirectory = staged.get().asFile
+        def frameworkDirectory = framework.get().asFile
+        frameworkDirectory.mkdirs()
+        runTool([javaTool('java'), '-Xmx1g', '-jar', apktool.get(), 'd', '-f', '-j', '2',
+            '-p', frameworkDirectory, '-o', stagingDirectory, originalApk.asFile])
+
+        // Use the committed application sources, including when a class was deleted or moved.
+        fileTree(stagingDirectory).matching {
+            include 'smali*/com/t4r4l/cellularproxy/**/*.smali'
+        }.files.each { source ->
+            if (!source.delete()) {
+                throw new GradleException("Could not remove staged application class ${source.name}")
+            }
+        }
+        copy {
+            from sources
+            into stagingDirectory
+        }
+        stageMarker.get().asFile.text = UUID.randomUUID().toString()
+    }
+}
+
+tasks.register('assembleUnsignedRecovery') {
+    dependsOn 'stageRecovery'
+    inputs.file(stageMarker).withPathSensitivity(PathSensitivity.NONE)
+    inputs.file(apktool)
+    outputs.file(unsignedApk)
+    doLast {
+        runTool([javaTool('java'), '-Xmx1g', '-jar', apktool.get(), 'b', '-j', '2',
+            '-p', framework.get().asFile, '-o', unsignedApk.get().asFile, staged.get().asFile])
+    }
+}
+
+tasks.register('createRecoveryKey') {
+    outputs.file(keystore)
+    doLast {
+        keystore.get().asFile.parentFile.mkdirs()
+        runTool([javaTool('keytool'), '-genkeypair', '-keystore', keystore.get().asFile,
+            '-storetype', 'PKCS12', '-storepass', 'android', '-alias', 'recovery-debug',
+            '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000',
+            '-dname', 'CN=CellularProxy Recovery Debug'])
+    }
+}
+
+tasks.register('assembleRecovered') {
+    dependsOn 'assembleUnsignedRecovery', 'createRecoveryKey'
+    inputs.file(unsignedApk)
+    inputs.file(keystore)
+    outputs.file(signedApk)
+    doLast {
+        signedApk.get().asFile.parentFile.mkdirs()
+        runTool([androidTool('zipalign', '.exe'), '-f', '-P', '16', '4',
+            unsignedApk.get().asFile, alignedApk.get().asFile])
+        runTool([androidTool('apksigner', '.bat'), 'sign', '--ks', keystore.get().asFile,
+            '--ks-key-alias', 'recovery-debug', '--ks-pass', 'pass:android',
+            '--v4-signing-enabled', 'false', '--out', signedApk.get().asFile, alignedApk.get().asFile])
+    }
+}
+
+tasks.named('assemble') {
+    dependsOn 'assembleRecovered'
+}

@@ -1,0 +1,15 @@
+/CellularProxy.apk
+/.recovery/
+/.gradle/
+**/build/
+/local.properties
+/.idea/
+*.iml
+*.apk
+*.aab
+*.idsig
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
